@@ -1,0 +1,460 @@
+#!/bin/sh
+':' //; for n in "$HOME/.local/bin/node" /opt/homebrew/bin/node /usr/local/bin/node /usr/bin/node; do [ -x "$n" ] && exec "$n" "$0" "$@"; done; exec node "$0" "$@"
+;
+
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+const RESET = '\x1b[0m';
+const DIM = '\x1b[2m';
+const BOLD_CYAN = '\x1b[1;36m';
+const YELLOW = '\x1b[33m';
+const GREEN = '\x1b[32m';
+const RED = '\x1b[31m';
+const BOLD_RED = '\x1b[1;31m';
+const BLUE = '\x1b[34m';
+const MAGENTA = '\x1b[35m';
+
+const SEP = `${DIM} │ ${RESET}`;
+const ANSI_RE = /\x1b\[[0-9;]*m/g;
+const ANSI_PREFIX_RE = /^\x1b\[[0-9;]*m/;
+const CACHE_TTL_MS = 10 * 60 * 1000;
+
+function clamp(n, min, max) {
+  return Math.min(max, Math.max(min, n));
+}
+
+function safeRealpath(p) {
+  try {
+    return fs.realpathSync(p);
+  } catch (err) {
+    return p;
+  }
+}
+
+function visibleLength(str) {
+  return str.replace(ANSI_RE, '').length;
+}
+
+function truncateAnsi(str, maxWidth) {
+  if (!maxWidth || maxWidth <= 0 || visibleLength(str) <= maxWidth) {
+    return str;
+  }
+  const suffix = maxWidth >= 3 ? '...' : '.'.repeat(maxWidth);
+  const keep = Math.max(0, maxWidth - suffix.length);
+  let out = '';
+  let seen = 0;
+  let i = 0;
+  while (i < str.length && seen < keep) {
+    const m = ANSI_PREFIX_RE.exec(str.slice(i));
+    if (m) {
+      out += m[0];
+      i += m[0].length;
+      continue;
+    }
+    out += str[i];
+    seen += 1;
+    i += 1;
+  }
+  return `${out}${RESET}${DIM}${suffix}${RESET}`;
+}
+
+function formatTokens(n) {
+  if (typeof n !== 'number' || !Number.isFinite(n) || n < 0) return '';
+  if (n >= 1000000) return `${(n / 1000000).toFixed(1)}M`;
+  if (n >= 1000) {
+    return n >= 100000 ? `${Math.round(n / 1000)}k` : `${(n / 1000).toFixed(1).replace(/\.0$/, '')}k`;
+  }
+  return String(Math.round(n));
+}
+
+function formatDuration(seconds) {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) {
+    return '';
+  }
+  if (seconds < 60) return '<1m';
+  const totalMins = Math.ceil(seconds / 60);
+  if (totalMins < 60) return `${totalMins}m`;
+  const totalHours = Math.floor(totalMins / 60);
+  const remMins = totalMins % 60;
+  if (totalHours < 24) {
+    return remMins > 0 ? `${totalHours}h${remMins}m` : `${totalHours}h`;
+  }
+  const days = Math.floor(totalHours / 24);
+  const remHours = totalHours % 24;
+  return remHours > 0 ? `${days}d${remHours}h` : `${days}d`;
+}
+
+function renderBar(pct, width, colorCode) {
+  if (width <= 0) return '';
+  const filled = Math.round((clamp(pct, 0, 100) / 100) * width);
+  const empty = Math.max(0, width - filled);
+  return `${colorCode}${'█'.repeat(filled)}${RESET}${DIM}${'░'.repeat(empty)}${RESET}`;
+}
+
+function contextColor(usedPct) {
+  if (usedPct >= 85) return RED;
+  if (usedPct >= 60) return YELLOW;
+  return GREEN;
+}
+
+function quotaColor(remPct) {
+  if (remPct < 20) return BOLD_RED;
+  if (remPct < 50) return YELLOW;
+  return GREEN;
+}
+
+function buildIdentityLine(data) {
+  const parts = [];
+
+  const modelObj = data.model || {};
+  let modelName = (modelObj.display_name || modelObj.id || 'Antigravity').trim();
+  if (
+    modelObj.effort &&
+    typeof modelObj.effort === 'string' &&
+    !/\((none|low|medium|high|xhigh|extra|max)\)/i.test(modelName)
+  ) {
+    modelName = `${modelName} (${modelObj.effort})`;
+  }
+  parts.push(`${BOLD_CYAN}[${modelName}]${RESET}`);
+
+  const rawDir = (data.workspace && data.workspace.current_dir) || data.cwd || '';
+  let dirPart = '';
+  if (rawDir) {
+    const home = os.homedir();
+    const isHome = rawDir === home || safeRealpath(rawDir) === safeRealpath(home);
+    const label = isHome ? '~' : (path.basename(rawDir) || rawDir);
+    dirPart = `${YELLOW}${label}${RESET}`;
+  }
+
+  let vcsPart = '';
+  if (data.vcs && data.vcs.branch) {
+    const vcsType = data.vcs.type || 'git';
+    const dirty = data.vcs.dirty ? `${YELLOW}*${RESET}` : '';
+    vcsPart = `${BLUE}${vcsType}:(${RESET}${GREEN}${data.vcs.branch}${RESET}${dirty}${BLUE})${RESET}`;
+  }
+
+  if (dirPart && vcsPart) {
+    parts.push(`${dirPart} ${vcsPart}`);
+  } else if (dirPart) {
+    parts.push(dirPart);
+  } else if (vcsPart) {
+    parts.push(vcsPart);
+  }
+
+  if (data.cycle_mode && typeof data.cycle_mode === 'string') {
+    parts.push(`${MAGENTA}mode:${data.cycle_mode}${RESET}`);
+  }
+
+  if (data.sandbox && data.sandbox.enabled === true) {
+    parts.push(`${DIM}sandbox${RESET}`);
+  }
+
+  return parts.join(SEP);
+}
+
+function extractContext(data) {
+  const cw = (data.context_window && typeof data.context_window === 'object') ? data.context_window : {};
+  const size = (typeof cw.context_window_size === 'number' && Number.isFinite(cw.context_window_size) && cw.context_window_size > 0)
+    ? cw.context_window_size
+    : 0;
+
+  let tokens = null;
+  if (typeof cw.current_usage === 'number' && Number.isFinite(cw.current_usage) && cw.current_usage >= 0) {
+    tokens = cw.current_usage;
+  } else if (cw.current_usage && typeof cw.current_usage === 'object') {
+    const u = cw.current_usage;
+    const sum = (u.input_tokens || 0)
+      + (u.cache_creation_input_tokens || 0)
+      + (u.cache_read_input_tokens || 0)
+      + (u.output_tokens || 0);
+    if (Number.isFinite(sum) && sum >= 0) {
+      tokens = sum;
+    }
+  }
+
+  let usedPct = 0;
+  if (typeof cw.used_percentage === 'number' && Number.isFinite(cw.used_percentage)) {
+    usedPct = clamp(cw.used_percentage, 0, 100);
+    if (tokens === null && size > 0) {
+      tokens = Math.round((usedPct / 100) * size);
+    }
+  } else if (typeof cw.remaining_percentage === 'number' && Number.isFinite(cw.remaining_percentage)) {
+    usedPct = clamp(100 - cw.remaining_percentage, 0, 100);
+    if (tokens === null && size > 0) {
+      tokens = Math.round((usedPct / 100) * size);
+    }
+  } else if (size > 0 && tokens !== null) {
+    usedPct = clamp((tokens / size) * 100, 0, 100);
+  }
+
+  return {
+    usedPct: Math.round(usedPct),
+    tokens,
+    size,
+  };
+}
+
+function getCachePath() {
+  if (process.env.AGY_STATUSLINE_CACHE) {
+    return process.env.AGY_STATUSLINE_CACHE;
+  }
+  const uid = typeof process.getuid === 'function' ? process.getuid() : 'user';
+  return path.join(os.tmpdir(), `agy-statusline-quota-${uid}.json`);
+}
+
+function hasLiveQuota(obj) {
+  if (!obj || typeof obj !== 'object') return false;
+  return Object.values(obj).some(
+    (v) =>
+      v &&
+      typeof v === 'object' &&
+      (typeof v.remaining_fraction === 'number' ||
+        typeof v.remaining_amount === 'number' ||
+        typeof v.remaining_percentage === 'number' ||
+        typeof v.used_percentage === 'number')
+  );
+}
+
+function loadOrUpdateQuotaCache(rawQuota) {
+  const cachePath = getCachePath();
+  if (hasLiveQuota(rawQuota)) {
+    try {
+      fs.writeFileSync(cachePath, JSON.stringify({ savedAtMs: Date.now(), quota: rawQuota }), 'utf8');
+    } catch (err) {
+      // Ignore cache write failures
+    }
+    return rawQuota;
+  }
+
+  try {
+    const raw = fs.readFileSync(cachePath, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed.savedAtMs === 'number' && parsed.quota && typeof parsed.quota === 'object') {
+      const ageMs = Date.now() - parsed.savedAtMs;
+      if (ageMs >= 0 && ageMs <= CACHE_TTL_MS) {
+        const elapsedSec = Math.floor(ageMs / 1000);
+        const adjusted = {};
+        for (const entry of Object.entries(parsed.quota)) {
+          const k = entry[0];
+          const b = entry[1];
+          if (b && typeof b === 'object') {
+            adjusted[k] = Object.assign({}, b, {
+              reset_in_seconds:
+                typeof b.reset_in_seconds === 'number'
+                  ? Math.max(0, b.reset_in_seconds - elapsedSec)
+                  : b.reset_in_seconds,
+            });
+          }
+        }
+        return adjusted;
+      }
+    }
+  } catch (err) {
+    // Cache miss or invalid cache
+  }
+  return {};
+}
+
+function parseBucket(bucket) {
+  if (!bucket || typeof bucket !== 'object') return null;
+
+  let remPct = null;
+  if (typeof bucket.remaining_fraction === 'number' && Number.isFinite(bucket.remaining_fraction)) {
+    remPct = Math.round(clamp(bucket.remaining_fraction * 100, 0, 100));
+  } else if (typeof bucket.remaining_percentage === 'number' && Number.isFinite(bucket.remaining_percentage)) {
+    remPct = Math.round(clamp(bucket.remaining_percentage, 0, 100));
+  } else if (typeof bucket.used_percentage === 'number' && Number.isFinite(bucket.used_percentage)) {
+    remPct = Math.round(clamp(100 - bucket.used_percentage, 0, 100));
+  }
+
+  if (remPct === null) return null;
+
+  let resetSec = null;
+  if (typeof bucket.reset_time === 'string' && bucket.reset_time) {
+    const ts = Date.parse(bucket.reset_time);
+    if (Number.isFinite(ts)) {
+      resetSec = Math.max(0, Math.round((ts - Date.now()) / 1000));
+    }
+  }
+  if (resetSec === null && typeof bucket.reset_in_seconds === 'number' && Number.isFinite(bucket.reset_in_seconds)) {
+    resetSec = Math.max(0, bucket.reset_in_seconds);
+  }
+
+  return {
+    remPct,
+    resetStr: formatDuration(resetSec),
+  };
+}
+
+function extractQuotas(data) {
+  const rawQuota =
+    data.quota && typeof data.quota === 'object'
+      ? data.quota
+      : data.quotas && typeof data.quotas === 'object'
+        ? data.quotas
+        : null;
+
+  const quotaObj = loadOrUpdateQuotaCache(rawQuota);
+
+  const modelObj = data.model || {};
+  const modelHint = [modelObj.id, modelObj.display_name, modelObj.quota_bucket]
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase();
+  const is3P = /(^|[^a-z0-9])(3p|claude|sonnet|opus|haiku|anthropic|gpt|openai)([^a-z0-9]|$)/i.test(modelHint);
+  const pref = is3P ? '3p' : 'gemini';
+
+  const entries = Object.entries(quotaObj).filter(
+    (entry) => entry[1] && typeof entry[1] === 'object' && entry[1].disabled !== true
+  );
+
+  const FIVE_H_RE = /5h|5-hour|five.?hour|hourly/i;
+  const WEEKLY_RE = /week|7d|seven.?day/i;
+
+  function findInEntries(list, exactNames, pattern) {
+    for (const name of exactNames) {
+      const hit = list.find((entry) => entry[0].toLowerCase() === name);
+      if (hit) return hit[1];
+    }
+    const regexHit = list.find((entry) => pattern.test(entry[0]));
+    return regexHit ? regexHit[1] : null;
+  }
+
+  const prefEntries = entries.filter((entry) => entry[0].toLowerCase().startsWith(pref));
+  let fiveHourRaw = findInEntries(prefEntries, [`${pref}-5h`], FIVE_H_RE);
+  let weeklyRaw = findInEntries(prefEntries, [`${pref}-weekly`, `${pref}-7d`], WEEKLY_RE);
+
+  if (!fiveHourRaw && !weeklyRaw) {
+    fiveHourRaw = findInEntries(entries, ['5h', 'five_hour'], FIVE_H_RE);
+    weeklyRaw = findInEntries(entries, ['weekly', '7d', 'seven_day'], WEEKLY_RE);
+  }
+
+  if (!fiveHourRaw && !weeklyRaw && data.rate_limits && typeof data.rate_limits === 'object') {
+    const rl = data.rate_limits;
+    if (rl.five_hour && typeof rl.five_hour.used_percentage === 'number') {
+      fiveHourRaw = {
+        remaining_fraction: (100 - rl.five_hour.used_percentage) / 100,
+        reset_time: typeof rl.five_hour.resets_at === 'number'
+          ? new Date(rl.five_hour.resets_at * 1000).toISOString()
+          : undefined,
+      };
+    }
+    if (rl.seven_day && typeof rl.seven_day.used_percentage === 'number') {
+      weeklyRaw = {
+        remaining_fraction: (100 - rl.seven_day.used_percentage) / 100,
+        reset_time: typeof rl.seven_day.resets_at === 'number'
+          ? new Date(rl.seven_day.resets_at * 1000).toISOString()
+          : undefined,
+      };
+    }
+  }
+
+  return {
+    is3P,
+    fiveHour: parseBucket(fiveHourRaw),
+    weekly: parseBucket(weeklyRaw),
+  };
+}
+
+function formatQuotaSegment(label, bucket, opts) {
+  if (!bucket) {
+    return `${DIM}${label} --${RESET}`;
+  }
+  const color = quotaColor(bucket.remPct);
+  const bar = opts.barWidth > 0 ? `${renderBar(bucket.remPct, opts.barWidth, color)} ` : '';
+  const pctStr = opts.showLeft ? `${color}${bucket.remPct}% left${RESET}` : `${color}${bucket.remPct}%${RESET}`;
+  const resetStr = bucket.resetStr ? ` ${DIM}(${bucket.resetStr})${RESET}` : '';
+  return `${DIM}${label}${RESET} ${bar}${pctStr}${resetStr}`;
+}
+
+function formatMetricsLine(ctxInfo, quotaInfo, opts) {
+  const ctxColor = contextColor(ctxInfo.usedPct);
+  const ctxBar = opts.barWidth > 0 ? `${renderBar(ctxInfo.usedPct, opts.barWidth, ctxColor)} ` : '';
+  const tokSuffix =
+    opts.showTokens && ctxInfo.size > 0 && ctxInfo.tokens !== null
+      ? ` ${DIM}(${formatTokens(ctxInfo.tokens)}/${formatTokens(ctxInfo.size)})${RESET}`
+      : '';
+  const ctxSeg = `${DIM}Ctx${RESET} ${ctxBar}${ctxColor}${ctxInfo.usedPct}%${RESET}${tokSuffix}`;
+
+  const fiveHLabel = quotaInfo.is3P ? '5h(3P)' : '5h';
+  const weeklyBase = opts.shortWeekly ? 'Wk' : 'Weekly';
+  const weeklyLabel = quotaInfo.is3P ? `${weeklyBase}(3P)` : weeklyBase;
+
+  const fiveHSeg = formatQuotaSegment(fiveHLabel, quotaInfo.fiveHour, opts);
+  const weeklySeg = formatQuotaSegment(weeklyLabel, quotaInfo.weekly, opts);
+
+  return [ctxSeg, fiveHSeg, weeklySeg].join(SEP);
+}
+
+function buildMetricsLine(data, termWidth) {
+  const ctxInfo = extractContext(data);
+  const quotaInfo = extractQuotas(data);
+
+  const tiers = [
+    { barWidth: 8, showTokens: true, showLeft: true, shortWeekly: false },
+    { barWidth: 6, showTokens: false, showLeft: true, shortWeekly: false },
+    { barWidth: 5, showTokens: false, showLeft: false, shortWeekly: true },
+    { barWidth: 0, showTokens: false, showLeft: true, shortWeekly: true },
+    { barWidth: 0, showTokens: false, showLeft: false, shortWeekly: true },
+  ];
+
+  for (const tier of tiers) {
+    const candidate = formatMetricsLine(ctxInfo, quotaInfo, tier);
+    if (visibleLength(candidate) <= termWidth) {
+      return candidate;
+    }
+  }
+  return truncateAnsi(formatMetricsLine(ctxInfo, quotaInfo, tiers[tiers.length - 1]), termWidth);
+}
+
+function readAllStdin() {
+  return new Promise((resolve) => {
+    if (process.stdin.isTTY) {
+      resolve('');
+      return;
+    }
+    const chunks = [];
+    process.stdin.setEncoding('utf8');
+    process.stdin.on('data', (chunk) => chunks.push(chunk));
+    process.stdin.on('end', () => resolve(chunks.join('')));
+    process.stdin.on('error', () => resolve(''));
+  });
+}
+
+async function main() {
+  try {
+    const raw = await readAllStdin();
+    if (!raw || !raw.trim()) {
+      console.log('[agy-statusline] Ready — enable in agy with: /statusline ~/.local/bin/agy-statusline');
+      return;
+    }
+
+    const data = JSON.parse(raw);
+    const termWidth =
+      typeof data.terminal_width === 'number' && data.terminal_width > 0
+        ? Math.floor(data.terminal_width)
+        : (process.stderr && process.stderr.columns) || 100;
+
+    const args = process.argv.slice(2);
+    const metricsOnly = args.includes('--metrics-only') || process.env.AGY_STATUSLINE_LAYOUT === 'metrics';
+    const singleLine = args.includes('--single-line') || process.env.AGY_STATUSLINE_LAYOUT === 'compact';
+
+    const identityLine = truncateAnsi(buildIdentityLine(data), termWidth);
+    const metricsLine = buildMetricsLine(data, termWidth);
+
+    if (metricsOnly) {
+      console.log(metricsLine);
+    } else if (singleLine) {
+      const combined = `${identityLine}${SEP}${metricsLine}`;
+      console.log(visibleLength(combined) <= termWidth ? combined : `${identityLine}\n${metricsLine}`);
+    } else {
+      console.log(`${identityLine}\n${metricsLine}`);
+    }
+  } catch (err) {
+    console.log(`${DIM}Ctx --${RESET}${SEP}${DIM}5h --${RESET}${SEP}${DIM}Weekly --${RESET}`);
+  }
+}
+
+main();
